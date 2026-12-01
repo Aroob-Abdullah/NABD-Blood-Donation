@@ -1,0 +1,11 @@
+{
+  "name": "nabd",
+  "private": true,
+  "description": "NABD - Blood Donation Platform (CSC 343, Group 1)",
+  "scripts": {
+    "setup": "npm --prefix frontend install",
+    "dev": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build",
+    "test": "npm --prefix frontend run test"
+  }
+}

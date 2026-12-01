@@ -1,0 +1,1103 @@
+-- =====================================================================================
+--  NABD | Blood Donation Platform — Supabase database (PostgreSQL)
+--  CSC 343 · Group 1 · Data Layer of the three-layer architecture (SDD section 3)
+--
+--  HOW TO RUN
+--    Supabase Dashboard → SQL Editor → New query → paste this whole file → Run.
+--    The script is safe to run again: it drops the NABD objects and recreates them
+--    with fresh demo data.
+--
+--  CONTENTS
+--    0. Clean up (drop old objects)
+--    1. Enum types
+--    2. Tables (from the SDD class diagram)
+--    3. Helper functions (roles / current time in Riyadh)
+--    4. Auth triggers (new user → profile + donor / staff row)
+--    5. Business functions (RPC) — booking, requests, matching, notifications, stock, slots
+--    6. Row Level Security (RBAC, NFR-05 / NFR-07)
+--    7. Realtime + scheduler (24-hour reminders, FR-27)
+--    8. Seed data (blood banks, centers, stock, slots, requests)
+--    9. Demo accounts (staff@nabd.sa / Staff@123, donor@nabd.sa / Donor@123)
+--
+--  Class diagram → tables
+--    User (abstract) → profiles          Donor            → donors
+--    BloodBankStaff  → blood_bank_staff  BloodBank        → blood_banks
+--    BloodStock      → blood_stock       DonationCenter   → donation_centers
+--    AppointmentSlot → appointment_slots DonationRequest  → donation_requests
+--    DonationAppointment → donation_appointments
+--    DonationRecord  → donation_records  Notification     → notifications
+--    (passwordHash is stored by Supabase Auth in auth.users.encrypted_password)
+-- =====================================================================================
+
+
+-- =====================================================================================
+-- 0. CLEAN UP
+-- =====================================================================================
+drop trigger if exists on_auth_user_created on auth.users;
+drop trigger if exists on_auth_user_email_updated on auth.users;
+
+-- remove previous demo accounts (their profile rows are removed by ON DELETE CASCADE)
+delete from auth.users
+where email in ('staff@nabd.sa', 'staff.jeddah@nabd.sa', 'staff.east@nabd.sa',
+                'donor@nabd.sa', 'faisal@example.com', 'lama@example.com', 'mohammed@example.com',
+                'khalid@example.com', 'hind@example.com', 'abdullah@example.com');
+
+drop table if exists public.notifications          cascade;
+drop table if exists public.donation_records       cascade;
+drop table if exists public.donation_appointments  cascade;
+drop table if exists public.donation_requests      cascade;
+drop table if exists public.appointment_slots      cascade;
+drop table if exists public.blood_stock            cascade;
+drop table if exists public.donation_centers       cascade;
+drop table if exists public.blood_bank_staff       cascade;
+drop table if exists public.donors                 cascade;
+drop table if exists public.profiles               cascade;
+drop table if exists public.blood_banks            cascade;
+
+drop type if exists public.user_role          cascade;
+drop type if exists public.blood_type         cascade;
+drop type if exists public.region_code        cascade;
+drop type if exists public.urgency_level      cascade;
+drop type if exists public.request_status     cascade;
+drop type if exists public.appointment_status cascade;
+drop type if exists public.notification_type  cascade;
+drop type if exists public.delivery_status    cascade;
+drop type if exists public.stock_operation    cascade;
+
+create extension if not exists pgcrypto with schema extensions;
+
+
+-- =====================================================================================
+-- 1. ENUM TYPES  (enumerations in the class diagram)
+-- =====================================================================================
+create type public.user_role          as enum ('DONOR', 'BLOOD_BANK_STAFF');
+create type public.blood_type         as enum ('A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-');
+create type public.region_code        as enum ('RIYADH', 'MAKKAH', 'MADINAH', 'EASTERN', 'QASSIM', 'ASIR', 'TABUK',
+                                               'HAIL', 'NORTHERN_BORDERS', 'JAZAN', 'NAJRAN', 'AL_BAHAH', 'AL_JAWF');
+create type public.urgency_level      as enum ('NORMAL', 'MEDIUM', 'URGENT');
+create type public.request_status     as enum ('ACTIVE', 'CLOSED');
+create type public.appointment_status as enum ('SCHEDULED', 'CANCELLED', 'COMPLETED', 'DEFERRED', 'NO_SHOW');
+create type public.notification_type  as enum ('MATCHING', 'CONFIRMATION', 'CANCELLATION', 'REMINDER');
+create type public.delivery_status    as enum ('DELIVERED', 'FAILED');
+create type public.stock_operation    as enum ('ADD', 'REDUCE');
+
+
+-- =====================================================================================
+-- 2. TABLES
+-- =====================================================================================
+
+-- BloodBank
+create table public.blood_banks (
+  bank_id     int generated by default as identity primary key,
+  name_ar     text not null,
+  name_en     text not null,
+  created_at  timestamptz not null default now()
+);
+
+-- User (abstract): one row per Supabase Auth account
+create table public.profiles (
+  user_id     uuid primary key references auth.users (id) on delete cascade,
+  email       text not null unique,
+  role        public.user_role not null default 'DONOR',
+  created_at  timestamptz not null default now()
+);
+
+-- Donor (FR-01): full name, phone, blood type, region
+create table public.donors (
+  user_id      uuid primary key references public.profiles (user_id) on delete cascade,
+  full_name    text not null check (char_length(btrim(full_name)) >= 3),
+  phone_number text not null check (phone_number ~ '^05[0-9]{8}$'),
+  blood_type   public.blood_type  not null,
+  region       public.region_code not null,
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now()
+);
+
+-- BloodBankStaff (works at one BloodBank). Created in advance by the platform administration (FR-03)
+create table public.blood_bank_staff (
+  user_id    uuid primary key references public.profiles (user_id) on delete cascade,
+  full_name  text not null,
+  bank_id    int  not null references public.blood_banks (bank_id),
+  created_at timestamptz not null default now()
+);
+
+-- DonationCenter (FR-10, FR-11, FR-12)
+create table public.donation_centers (
+  center_id     int generated by default as identity primary key,
+  bank_id       int  not null references public.blood_banks (bank_id) on delete cascade,
+  name_ar       text not null,
+  name_en       text not null,
+  address_ar    text not null,
+  address_en    text not null,
+  city_ar       text not null,
+  city_en       text not null,
+  region        public.region_code not null,
+  working_hours text not null,
+  contact_info  text not null,
+  latitude      double precision not null check (latitude  between -90  and 90),
+  longitude     double precision not null check (longitude between -180 and 180),
+  created_at    timestamptz not null default now()
+);
+
+-- BloodStock (FR-18, FR-19)
+create table public.blood_stock (
+  stock_id        int generated by default as identity primary key,
+  bank_id         int not null references public.blood_banks (bank_id) on delete cascade,
+  blood_type      public.blood_type not null,
+  available_units int not null default 0 check (available_units >= 0),
+  last_updated    timestamptz not null default now(),
+  unique (bank_id, blood_type)
+);
+
+-- AppointmentSlot (FR-28): date, time range, max donors per slot
+create table public.appointment_slots (
+  slot_id          bigint generated by default as identity primary key,
+  center_id        int  not null references public.donation_centers (center_id) on delete cascade,
+  slot_date        date not null,
+  start_time       time not null,
+  end_time         time not null,
+  max_donors       int  not null check (max_donors between 1 and 200),
+  current_bookings int  not null default 0,
+  created_at       timestamptz not null default now(),
+  constraint slot_time_range check (end_time > start_time),
+  constraint slot_capacity   check (current_bookings between 0 and max_donors)  -- FR-13: never over-book
+);
+
+-- DonationRequest (FR-20, FR-21). Request numbers start at #1040 like the Figma design
+create table public.donation_requests (
+  request_id          bigint generated by default as identity (start with 1048) primary key,
+  center_id           int not null references public.donation_centers (center_id),
+  created_by          uuid references public.blood_bank_staff (user_id) on delete set null,
+  required_blood_type public.blood_type    not null,
+  quantity            int not null check (quantity between 1 and 500),
+  urgency_level       public.urgency_level  not null,
+  status              public.request_status not null default 'ACTIVE',
+  created_at          timestamptz not null default now(),
+  updated_at          timestamptz not null default now(),
+  closed_at           timestamptz,
+  constraint closed_has_date check ((status = 'CLOSED') = (closed_at is not null))
+);
+
+-- DonationAppointment (FR-13 … FR-16, FR-23, FR-24)
+create table public.donation_appointments (
+  appointment_id    bigint generated by default as identity primary key,
+  donor_id          uuid   not null references public.donors (user_id) on delete cascade,
+  slot_id           bigint not null references public.appointment_slots (slot_id) on delete restrict,
+  request_id        bigint references public.donation_requests (request_id) on delete set null,
+  booking_date      timestamptz not null default now(),
+  status            public.appointment_status not null default 'SCHEDULED',
+  status_updated_at timestamptz,
+  updated_by        uuid references public.profiles (user_id) on delete set null,
+  reminder_sent_at  timestamptz
+);
+
+-- DonationRecord (FR-17): created only when an appointment is COMPLETED (FR-24)
+create table public.donation_records (
+  donation_id    bigint generated by default as identity primary key,
+  donor_id       uuid   not null references public.donors (user_id) on delete cascade,
+  appointment_id bigint not null unique references public.donation_appointments (appointment_id) on delete cascade,
+  center_id      int    not null references public.donation_centers (center_id),
+  donation_date  date   not null,
+  blood_type     public.blood_type not null,
+  created_at     timestamptz not null default now()
+);
+
+-- Notification + delivery log (FR-26, FR-27)
+create table public.notifications (
+  notification_id bigint generated by default as identity primary key,
+  donor_id        uuid not null references public.donors (user_id) on delete cascade,
+  bank_id         int  references public.blood_banks (bank_id) on delete set null,
+  type            public.notification_type not null,
+  message         text  not null default '',
+  data            jsonb not null default '{}'::jsonb,   -- values used to show the message in Arabic or English
+  sent_at         timestamptz not null default now(),
+  delivery_status public.delivery_status not null default 'DELIVERED',
+  request_id      bigint references public.donation_requests (request_id) on delete set null,
+  appointment_id  bigint references public.donation_appointments (appointment_id) on delete set null,
+  is_read         boolean not null default false
+);
+
+-- Indexes for the common queries (NFR-03: respond within 2 seconds)
+create index donors_match_idx          on public.donors (blood_type, region);
+create index centers_bank_idx          on public.donation_centers (bank_id);
+create index slots_center_date_idx     on public.appointment_slots (center_id, slot_date);
+create index requests_status_type_idx  on public.donation_requests (status, required_blood_type);
+create index requests_center_idx       on public.donation_requests (center_id);
+create index appointments_donor_idx    on public.donation_appointments (donor_id);
+create index appointments_slot_idx     on public.donation_appointments (slot_id);
+create index records_donor_idx         on public.donation_records (donor_id, donation_date desc);
+create index notifications_donor_idx   on public.notifications (donor_id, sent_at desc);
+create index notifications_bank_idx    on public.notifications (bank_id, sent_at desc);
+create index notifications_request_idx on public.notifications (request_id);
+
+
+-- =====================================================================================
+-- 3. HELPER FUNCTIONS
+-- =====================================================================================
+
+-- Local time in Saudi Arabia (appointment slots are stored as local date + time)
+create or replace function public.app_now()
+returns timestamp language sql stable
+as $$ select (now() at time zone 'Asia/Riyadh') $$;
+
+create or replace function public.app_today()
+returns date language sql stable
+as $$ select (now() at time zone 'Asia/Riyadh')::date $$;
+
+-- Role of the logged-in user (null for anonymous)
+create or replace function public.current_user_role()
+returns public.user_role language sql stable security definer set search_path = public
+as $$ select role from public.profiles where user_id = auth.uid() $$;
+
+create or replace function public.is_staff()
+returns boolean language sql stable security definer set search_path = public
+as $$ select exists (select 1 from public.blood_bank_staff where user_id = auth.uid()) $$;
+
+-- Blood bank of the logged-in staff member (null for donors)
+create or replace function public.staff_bank_id()
+returns int language sql stable security definer set search_path = public
+as $$ select bank_id from public.blood_bank_staff where user_id = auth.uid() $$;
+
+create or replace function public.center_bank_id(p_center_id int)
+returns int language sql stable security definer set search_path = public
+as $$ select bank_id from public.donation_centers where center_id = p_center_id $$;
+
+-- Staff may read a donor's name/phone only when the donor booked at, or was notified by, their bank
+create or replace function public.staff_can_view_donor(p_donor_id uuid)
+returns boolean language sql stable security definer set search_path = public
+as $$
+  select public.staff_bank_id() is not null and (
+    exists (select 1
+              from public.donation_appointments a
+              join public.appointment_slots s on s.slot_id = a.slot_id
+              join public.donation_centers  c on c.center_id = s.center_id
+             where a.donor_id = p_donor_id and c.bank_id = public.staff_bank_id())
+    or exists (select 1 from public.notifications n
+                where n.donor_id = p_donor_id and n.bank_id = public.staff_bank_id())
+  )
+$$;
+
+create or replace function public.require_staff()
+returns int language plpgsql stable security definer set search_path = public
+as $$
+declare v_bank int;
+begin
+  if auth.uid() is null then raise exception 'NOT_AUTHENTICATED'; end if;
+  select bank_id into v_bank from public.blood_bank_staff where user_id = auth.uid();
+  if v_bank is null then raise exception 'NOT_AUTHORIZED'; end if;
+  return v_bank;
+end $$;
+
+create or replace function public.require_donor()
+returns uuid language plpgsql stable security definer set search_path = public
+as $$
+begin
+  if auth.uid() is null then raise exception 'NOT_AUTHENTICATED'; end if;
+  if not exists (select 1 from public.donors where user_id = auth.uid()) then raise exception 'NOT_AUTHORIZED'; end if;
+  return auth.uid();
+end $$;
+
+
+-- =====================================================================================
+-- 4. AUTH TRIGGERS
+--    Donors register from the app (UC-01). The form values arrive in raw_user_meta_data.
+--    Staff accounts are created by the administration with raw_app_meta_data.role = BLOOD_BANK_STAFF
+--    (app metadata cannot be set by users, so nobody can register themselves as staff).
+-- =====================================================================================
+create or replace function public._create_profile(p_user auth.users)
+returns void language plpgsql security definer set search_path = public
+as $$
+declare
+  v_role public.user_role := case when p_user.raw_app_meta_data ->> 'role' = 'BLOOD_BANK_STAFF'
+                                  then 'BLOOD_BANK_STAFF' else 'DONOR' end;
+  m jsonb := coalesce(p_user.raw_user_meta_data, '{}'::jsonb);
+begin
+  insert into public.profiles (user_id, email, role) values (p_user.id, lower(p_user.email), v_role);
+
+  if v_role = 'BLOOD_BANK_STAFF' then
+    insert into public.blood_bank_staff (user_id, full_name, bank_id)
+    values (p_user.id,
+            coalesce(p_user.raw_app_meta_data ->> 'full_name', m ->> 'full_name', split_part(p_user.email, '@', 1)),
+            (p_user.raw_app_meta_data ->> 'bank_id')::int);
+  elsif m ? 'blood_type' then
+    -- FR-02: the CHECK constraints validate name / phone; enum casts validate blood type / region
+    insert into public.donors (user_id, full_name, phone_number, blood_type, region)
+    values (p_user.id, btrim(m ->> 'full_name'), m ->> 'phone_number',
+            (m ->> 'blood_type')::public.blood_type, (m ->> 'region')::public.region_code);
+  end if;
+end $$;
+
+create or replace function public.handle_new_user()
+returns trigger language plpgsql security definer set search_path = public
+as $$
+begin
+  perform public._create_profile(new);
+  return new;
+end $$;
+
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- keep profiles.email in sync after a confirmed email change (FR-05)
+create or replace function public.handle_user_email_change()
+returns trigger language plpgsql security definer set search_path = public
+as $$
+begin
+  update public.profiles set email = lower(new.email) where user_id = new.id;
+  return new;
+end $$;
+
+create trigger on_auth_user_email_updated
+  after update of email on auth.users
+  for each row when (old.email is distinct from new.email)
+  execute function public.handle_user_email_change();
+
+-- donors.updated_at
+create or replace function public.touch_updated_at()
+returns trigger language plpgsql as $$ begin new.updated_at := now(); return new; end $$;
+
+create trigger donors_touch before update on public.donors
+  for each row execute function public.touch_updated_at();
+
+-- Accounts that registered before this script was (re)run get their profile rows back
+do $$
+declare u auth.users;
+begin
+  for u in select * from auth.users where id not in (select user_id from public.profiles) loop
+    begin
+      perform public._create_profile(u);
+    exception when others then
+      raise notice 'Could not restore profile for % (%)', u.email, sqlerrm;
+    end;
+  end loop;
+end $$;
+
+
+-- =====================================================================================
+-- 5. BUSINESS FUNCTIONS (called from the app with supabase.rpc(...))
+--    Errors use the same codes as the frontend: RAISE EXCEPTION 'SLOT_FULL', ...
+-- =====================================================================================
+
+-- ---------- Notification & Alert Service --------------------------------------------
+-- Sends one notification and records its delivery status. If delivery fails the row is
+-- stored as FAILED and the caller continues with the next donor (UC-11 alternative flow 2).
+create or replace function public._send_notification(
+  p_donor_id uuid, p_type public.notification_type, p_bank_id int,
+  p_request_id bigint default null, p_appointment_id bigint default null)
+returns public.delivery_status
+language plpgsql security definer set search_path = public
+as $$
+declare
+  v_center public.donation_centers;
+  v_slot   public.appointment_slots;
+  v_bt     public.blood_type;
+  v_data   jsonb;
+  v_msg    text;
+begin
+  if p_request_id is not null then
+    select c.* into v_center from public.donation_requests r join public.donation_centers c on c.center_id = r.center_id
+     where r.request_id = p_request_id;
+    select required_blood_type into v_bt from public.donation_requests where request_id = p_request_id;
+  end if;
+  if p_appointment_id is not null then
+    select s.* into v_slot from public.donation_appointments a join public.appointment_slots s on s.slot_id = a.slot_id
+     where a.appointment_id = p_appointment_id;
+    if v_center.center_id is null then
+      select * into v_center from public.donation_centers where center_id = v_slot.center_id;
+    end if;
+  end if;
+  if v_bt is null then select blood_type into v_bt from public.donors where user_id = p_donor_id; end if;
+
+  v_data := jsonb_build_object(
+    'bloodType', v_bt, 'centerAr', v_center.name_ar, 'centerEn', v_center.name_en,
+    'date', v_slot.slot_date, 'time', to_char(v_slot.start_time, 'HH24:MI'), 'requestId', p_request_id);
+
+  v_msg := case p_type
+    when 'MATCHING'     then format('يوجد طلب دم مطابق لفصيلتك (%s) في %s', v_bt, v_center.name_ar)
+    when 'CONFIRMATION' then format('تم تأكيد موعد تبرعك في %s — %s الساعة %s', v_center.name_ar, v_slot.slot_date, to_char(v_slot.start_time, 'HH24:MI'))
+    when 'CANCELLATION' then format('تم إلغاء موعد التبرع الخاص بك في %s — %s', v_center.name_ar, v_slot.slot_date)
+    when 'REMINDER'     then format('تذكير: موعد تبرعك غداً في %s — %s الساعة %s', v_center.name_ar, v_slot.slot_date, to_char(v_slot.start_time, 'HH24:MI'))
+  end;
+
+  begin
+    insert into public.notifications (donor_id, bank_id, type, message, data, delivery_status, request_id, appointment_id)
+    values (p_donor_id, coalesce(p_bank_id, v_center.bank_id), p_type, coalesce(v_msg, ''), v_data, 'DELIVERED', p_request_id, p_appointment_id);
+    return 'DELIVERED';
+  exception when others then
+    begin
+      insert into public.notifications (donor_id, bank_id, type, message, data, delivery_status, request_id, appointment_id)
+      values (p_donor_id, coalesce(p_bank_id, v_center.bank_id), p_type, coalesce(v_msg, ''), v_data, 'FAILED', p_request_id, p_appointment_id);
+    exception when others then null;
+    end;
+    return 'FAILED';
+  end;
+end $$;
+
+-- ---------- Donor & Request Matching Engine (UC-16, FR-25) -----------------------------
+-- same blood type (exact) AND same region as the donation center
+create or replace function public._matching_donors(p_blood_type public.blood_type, p_center_id int)
+returns setof uuid language sql stable security definer set search_path = public
+as $$
+  select d.user_id
+    from public.donors d
+    join public.donation_centers c on c.center_id = p_center_id
+   where d.blood_type = p_blood_type and d.region = c.region
+$$;
+
+-- Preview shown on the Create Request page: how many donors will be notified
+create or replace function public.count_matching_donors(p_blood_type public.blood_type, p_center_id int)
+returns int language plpgsql stable security definer set search_path = public
+as $$
+declare v_bank int := public.require_staff();
+begin
+  if public.center_bank_id(p_center_id) is distinct from v_bank then raise exception 'NOT_AUTHORIZED'; end if;
+  return (select count(*) from public._matching_donors(p_blood_type, p_center_id));
+end $$;
+
+-- ---------- Blood Request Management (UC-11 / UC-13) ----------------------------------
+-- FR-20 + FR-25 + FR-26: create the request, find matching donors, notify them, log delivery
+create or replace function public.create_donation_request(
+  p_blood_type public.blood_type, p_quantity int, p_urgency public.urgency_level, p_center_id int)
+returns jsonb language plpgsql security definer set search_path = public
+as $$
+declare
+  v_bank int := public.require_staff();
+  v_id bigint;
+  v_donor uuid;
+  v_matched int := 0;
+  v_delivered int := 0;
+  v_failed int := 0;
+begin
+  if p_blood_type is null or p_urgency is null or p_center_id is null or p_quantity is null or p_quantity < 1 then
+    raise exception 'VALIDATION';
+  end if;
+  if public.center_bank_id(p_center_id) is distinct from v_bank then raise exception 'NOT_AUTHORIZED'; end if;
+
+  insert into public.donation_requests (center_id, created_by, required_blood_type, quantity, urgency_level)
+  values (p_center_id, auth.uid(), p_blood_type, p_quantity, p_urgency)
+  returning request_id into v_id;
+
+  for v_donor in select * from public._matching_donors(p_blood_type, p_center_id) loop
+    v_matched := v_matched + 1;
+    if public._send_notification(v_donor, 'MATCHING', v_bank, v_id, null) = 'DELIVERED' then
+      v_delivered := v_delivered + 1;
+    else
+      v_failed := v_failed + 1;
+    end if;
+  end loop;
+
+  return jsonb_build_object('request_id', v_id, 'matched', v_matched, 'delivered', v_delivered, 'failed', v_failed);
+end $$;
+
+-- FR-21: update an ACTIVE request of the staff member's bank
+create or replace function public.update_donation_request(
+  p_request_id bigint, p_blood_type public.blood_type, p_quantity int, p_urgency public.urgency_level, p_center_id int)
+returns void language plpgsql security definer set search_path = public
+as $$
+declare
+  v_bank int := public.require_staff();
+  v_req public.donation_requests;
+begin
+  select * into v_req from public.donation_requests where request_id = p_request_id for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+  if public.center_bank_id(v_req.center_id) is distinct from v_bank
+     or public.center_bank_id(p_center_id) is distinct from v_bank then raise exception 'NOT_AUTHORIZED'; end if;
+  if v_req.status = 'CLOSED' then raise exception 'REQUEST_CLOSED'; end if;
+  if p_quantity is null or p_quantity < 1 then raise exception 'VALIDATION'; end if;
+
+  update public.donation_requests
+     set required_blood_type = p_blood_type, quantity = p_quantity, urgency_level = p_urgency,
+         center_id = p_center_id, updated_at = now()
+   where request_id = p_request_id;
+end $$;
+
+-- FR-21: close a request (Active → Closed, state machine in SDD section 6)
+create or replace function public.close_donation_request(p_request_id bigint)
+returns void language plpgsql security definer set search_path = public
+as $$
+declare
+  v_bank int := public.require_staff();
+  v_req public.donation_requests;
+begin
+  select * into v_req from public.donation_requests where request_id = p_request_id for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+  if public.center_bank_id(v_req.center_id) is distinct from v_bank then raise exception 'NOT_AUTHORIZED'; end if;
+  if v_req.status = 'CLOSED' then raise exception 'REQUEST_CLOSED'; end if;
+  update public.donation_requests set status = 'CLOSED', closed_at = now(), updated_at = now()
+   where request_id = p_request_id;
+end $$;
+
+-- ---------- Appointment & Slot Management ---------------------------------------------
+-- UC-07 / FR-13, FR-14, FR-27: book a slot (never above max_donors) + confirmation notification
+create or replace function public.book_appointment(p_slot_id bigint, p_request_id bigint default null)
+returns bigint language plpgsql security definer set search_path = public
+as $$
+declare
+  v_donor uuid := public.require_donor();
+  v_slot public.appointment_slots;
+  v_id bigint;
+begin
+  -- lock the slot row so two donors cannot take the last place at the same time
+  select * into v_slot from public.appointment_slots where slot_id = p_slot_id for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+  if (v_slot.slot_date + v_slot.start_time) <= public.app_now() then raise exception 'SLOT_IN_PAST'; end if;
+  if v_slot.current_bookings >= v_slot.max_donors then raise exception 'SLOT_FULL'; end if;
+  if exists (select 1 from public.donation_appointments a
+               join public.appointment_slots s on s.slot_id = a.slot_id
+              where a.donor_id = v_donor and a.status = 'SCHEDULED' and s.slot_date = v_slot.slot_date) then
+    raise exception 'ALREADY_BOOKED';
+  end if;
+  if p_request_id is not null and not exists (select 1 from public.donation_requests where request_id = p_request_id) then
+    p_request_id := null;
+  end if;
+
+  insert into public.donation_appointments (donor_id, slot_id, request_id)
+  values (v_donor, p_slot_id, p_request_id)
+  returning appointment_id into v_id;
+
+  update public.appointment_slots set current_bookings = current_bookings + 1 where slot_id = p_slot_id;
+
+  perform public._send_notification(v_donor, 'CONFIRMATION', null, null, v_id);
+  perform public.send_due_reminders();   -- booking for tomorrow → reminder right away
+  return v_id;
+end $$;
+
+-- UC-07b / FR-16, FR-27: donor cancels an upcoming appointment + cancellation notification
+create or replace function public.cancel_appointment(p_appointment_id bigint)
+returns void language plpgsql security definer set search_path = public
+as $$
+declare
+  v_donor uuid := public.require_donor();
+  v_appt public.donation_appointments;
+  v_slot public.appointment_slots;
+begin
+  select * into v_appt from public.donation_appointments where appointment_id = p_appointment_id for update;
+  if not found or v_appt.donor_id <> v_donor then raise exception 'NOT_FOUND'; end if;
+  select * into v_slot from public.appointment_slots where slot_id = v_appt.slot_id for update;
+  if v_appt.status <> 'SCHEDULED' or (v_slot.slot_date + v_slot.start_time) <= public.app_now() then
+    raise exception 'INVALID_STATUS_CHANGE';
+  end if;
+
+  update public.donation_appointments
+     set status = 'CANCELLED', status_updated_at = now(), updated_by = v_donor
+   where appointment_id = p_appointment_id;
+  update public.appointment_slots set current_bookings = greatest(current_bookings - 1, 0) where slot_id = v_slot.slot_id;
+
+  perform public._send_notification(v_donor, 'CANCELLATION', null, null, p_appointment_id);
+end $$;
+
+-- UC-15 / FR-24: Completed / No-show / Deferred. Only COMPLETED adds a donation record (FR-17)
+create or replace function public.update_appointment_status(p_appointment_id bigint, p_status public.appointment_status)
+returns void language plpgsql security definer set search_path = public
+as $$
+declare
+  v_bank int := public.require_staff();
+  v_appt public.donation_appointments;
+  v_slot public.appointment_slots;
+begin
+  if p_status not in ('COMPLETED', 'NO_SHOW', 'DEFERRED') then raise exception 'INVALID_STATUS_CHANGE'; end if;
+  select * into v_appt from public.donation_appointments where appointment_id = p_appointment_id for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+  select * into v_slot from public.appointment_slots where slot_id = v_appt.slot_id;
+  if public.center_bank_id(v_slot.center_id) is distinct from v_bank then raise exception 'NOT_AUTHORIZED'; end if;
+  if v_appt.status <> 'SCHEDULED' then raise exception 'INVALID_STATUS_CHANGE'; end if;
+  if v_slot.slot_date > public.app_today() then raise exception 'APPOINTMENT_IN_FUTURE'; end if;
+
+  update public.donation_appointments
+     set status = p_status, status_updated_at = now(), updated_by = auth.uid()
+   where appointment_id = p_appointment_id;
+
+  if p_status = 'COMPLETED' then
+    insert into public.donation_records (donor_id, appointment_id, center_id, donation_date, blood_type)
+    select v_appt.donor_id, v_appt.appointment_id, v_slot.center_id, v_slot.slot_date, d.blood_type
+      from public.donors d where d.user_id = v_appt.donor_id;
+  end if;
+end $$;
+
+-- UC-19 / FR-28: create (p_slot_id = null) or edit a time slot
+create or replace function public.save_appointment_slot(
+  p_slot_id bigint, p_center_id int, p_date date, p_start time, p_end time, p_max int)
+returns bigint language plpgsql security definer set search_path = public
+as $$
+declare
+  v_bank int := public.require_staff();
+  v_slot public.appointment_slots;
+  v_id bigint;
+begin
+  if public.center_bank_id(p_center_id) is distinct from v_bank then raise exception 'NOT_AUTHORIZED'; end if;
+  if p_end <= p_start then raise exception 'INVALID_TIME_RANGE'; end if;
+  if p_max is null or p_max < 1 then raise exception 'VALIDATION'; end if;
+  if (p_date + p_start) <= public.app_now() then raise exception 'SLOT_IN_PAST'; end if;
+
+  if p_slot_id is null then
+    insert into public.appointment_slots (center_id, slot_date, start_time, end_time, max_donors)
+    values (p_center_id, p_date, p_start, p_end, p_max)
+    returning slot_id into v_id;
+    return v_id;
+  end if;
+
+  select * into v_slot from public.appointment_slots where slot_id = p_slot_id for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+  if public.center_bank_id(v_slot.center_id) is distinct from v_bank then raise exception 'NOT_AUTHORIZED'; end if;
+  if p_max < v_slot.current_bookings then raise exception 'CAPACITY_BELOW_BOOKINGS'; end if;
+  if v_slot.current_bookings > 0 and (v_slot.slot_date <> p_date or v_slot.start_time <> p_start or v_slot.center_id <> p_center_id) then
+    raise exception 'SLOT_HAS_BOOKINGS';
+  end if;
+
+  update public.appointment_slots
+     set center_id = p_center_id, slot_date = p_date, start_time = p_start, end_time = p_end, max_donors = p_max
+   where slot_id = p_slot_id;
+  return p_slot_id;
+end $$;
+
+create or replace function public.delete_appointment_slot(p_slot_id bigint)
+returns void language plpgsql security definer set search_path = public
+as $$
+declare
+  v_bank int := public.require_staff();
+  v_slot public.appointment_slots;
+begin
+  select * into v_slot from public.appointment_slots where slot_id = p_slot_id for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+  if public.center_bank_id(v_slot.center_id) is distinct from v_bank then raise exception 'NOT_AUTHORIZED'; end if;
+  if v_slot.current_bookings > 0 or exists (select 1 from public.donation_appointments where slot_id = p_slot_id) then
+    raise exception 'SLOT_HAS_BOOKINGS';
+  end if;
+  delete from public.appointment_slots where slot_id = p_slot_id;
+end $$;
+
+-- ---------- Blood Inventory Management (UC-10, FR-19) ---------------------------------
+create or replace function public.update_blood_stock(p_blood_type public.blood_type, p_operation public.stock_operation, p_units int)
+returns public.blood_stock language plpgsql security definer set search_path = public
+as $$
+declare
+  v_bank int := public.require_staff();
+  v_row public.blood_stock;
+begin
+  if p_units is null or p_units < 1 then raise exception 'VALIDATION'; end if;
+  insert into public.blood_stock (bank_id, blood_type, available_units)
+  values (v_bank, p_blood_type, 0)
+  on conflict (bank_id, blood_type) do nothing;
+
+  select * into v_row from public.blood_stock where bank_id = v_bank and blood_type = p_blood_type for update;
+  if p_operation = 'REDUCE' and p_units > v_row.available_units then raise exception 'INSUFFICIENT_STOCK'; end if;
+
+  update public.blood_stock
+     set available_units = available_units + case when p_operation = 'ADD' then p_units else -p_units end,
+         last_updated = now()
+   where stock_id = v_row.stock_id
+  returning * into v_row;
+  return v_row;
+end $$;
+
+-- ---------- Scheduler (UC-18, FR-27): reminder 24 hours before the appointment ---------
+create or replace function public.send_due_reminders()
+returns int language plpgsql security definer set search_path = public
+as $$
+declare
+  v_appt record;
+  v_count int := 0;
+begin
+  for v_appt in
+    select a.appointment_id, a.donor_id
+      from public.donation_appointments a
+      join public.appointment_slots s on s.slot_id = a.slot_id
+     where a.status = 'SCHEDULED'
+       and a.reminder_sent_at is null
+       and (s.slot_date + s.start_time) >  public.app_now()
+       and (s.slot_date + s.start_time) <= public.app_now() + interval '24 hours'
+     for update of a skip locked
+  loop
+    perform public._send_notification(v_appt.donor_id, 'REMINDER', null, null, v_appt.appointment_id);
+    update public.donation_appointments set reminder_sent_at = now() where appointment_id = v_appt.appointment_id;
+    v_count := v_count + 1;
+  end loop;
+  return v_count;
+end $$;
+
+-- ---------- Staff dashboard numbers ---------------------------------------------------
+create or replace function public.staff_dashboard_stats()
+returns jsonb language plpgsql stable security definer set search_path = public
+as $$
+declare v_bank int := public.require_staff();
+begin
+  return jsonb_build_object(
+    'totalUnits',    (select coalesce(sum(available_units), 0) from public.blood_stock where bank_id = v_bank),
+    'lowStockTypes', (select count(*) from public.blood_stock where bank_id = v_bank and available_units < 10),
+    'activeRequests',(select count(*) from public.donation_requests r join public.donation_centers c using (center_id)
+                       where c.bank_id = v_bank and r.status = 'ACTIVE'),
+    'todayAppointments', (select count(*) from public.donation_appointments a
+                            join public.appointment_slots s using (slot_id) join public.donation_centers c using (center_id)
+                           where c.bank_id = v_bank and s.slot_date = public.app_today() and a.status <> 'CANCELLED'),
+    'todayPending',  (select count(*) from public.donation_appointments a
+                            join public.appointment_slots s using (slot_id) join public.donation_centers c using (center_id)
+                           where c.bank_id = v_bank and s.slot_date = public.app_today() and a.status = 'SCHEDULED'),
+    'notificationsToday', (select count(*) from public.notifications
+                            where bank_id = v_bank and (sent_at at time zone 'Asia/Riyadh')::date = public.app_today()),
+    'failedToday',   (select count(*) from public.notifications
+                       where bank_id = v_bank and delivery_status = 'FAILED'
+                         and (sent_at at time zone 'Asia/Riyadh')::date = public.app_today())
+  );
+end $$;
+
+-- ---------- Administration helpers (run from the SQL editor only) ----------------------
+-- Turn an existing account (e.g. created in Dashboard → Authentication → Add user) into staff
+create or replace function public.promote_to_staff(p_email text, p_bank_id int, p_full_name text)
+returns void language plpgsql security definer set search_path = public
+as $$
+declare v_id uuid;
+begin
+  select id into v_id from auth.users where lower(email) = lower(p_email);
+  if v_id is null then raise exception 'NOT_FOUND'; end if;
+  insert into public.profiles (user_id, email, role) values (v_id, lower(p_email), 'BLOOD_BANK_STAFF')
+  on conflict (user_id) do update set role = 'BLOOD_BANK_STAFF';
+  delete from public.donors where user_id = v_id;
+  insert into public.blood_bank_staff (user_id, full_name, bank_id) values (v_id, p_full_name, p_bank_id)
+  on conflict (user_id) do update set full_name = excluded.full_name, bank_id = excluded.bank_id;
+  update auth.users
+     set raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb) || jsonb_build_object('role', 'BLOOD_BANK_STAFF', 'bank_id', p_bank_id)
+   where id = v_id;
+end $$;
+
+-- Create a confirmed Supabase Auth account directly in SQL (used for the demo accounts)
+create or replace function public.create_auth_account(p_email text, p_password text, p_app_meta jsonb, p_user_meta jsonb)
+returns uuid language plpgsql security definer set search_path = public, extensions
+as $$
+declare v_id uuid := gen_random_uuid();
+begin
+  insert into auth.users (instance_id, id, aud, role, email, encrypted_password, email_confirmed_at,
+                          raw_app_meta_data, raw_user_meta_data, created_at, updated_at,
+                          confirmation_token, recovery_token, email_change_token_new, email_change)
+  values ('00000000-0000-0000-0000-000000000000', v_id, 'authenticated', 'authenticated', lower(p_email),
+          extensions.crypt(p_password, extensions.gen_salt('bf')), now(),
+          '{"provider":"email","providers":["email"]}'::jsonb || coalesce(p_app_meta, '{}'::jsonb),
+          coalesce(p_user_meta, '{}'::jsonb), now(), now(), '', '', '', '');
+
+  insert into auth.identities (id, user_id, provider_id, identity_data, provider, last_sign_in_at, created_at, updated_at)
+  values (gen_random_uuid(), v_id, v_id::text,
+          jsonb_build_object('sub', v_id::text, 'email', lower(p_email), 'email_verified', true, 'phone_verified', false),
+          'email', now(), now(), now());
+  return v_id;
+end $$;
+
+create or replace function public.create_staff_account(p_email text, p_password text, p_full_name text, p_bank_id int)
+returns uuid language sql security definer set search_path = public
+as $$
+  select public.create_auth_account(p_email, p_password,
+           jsonb_build_object('role', 'BLOOD_BANK_STAFF', 'bank_id', p_bank_id, 'full_name', p_full_name),
+           jsonb_build_object('full_name', p_full_name))
+$$;
+
+-- ---------- Function permissions -------------------------------------------------------
+-- internal / admin functions: not callable from the app
+revoke execute on function public._send_notification(uuid, public.notification_type, int, bigint, bigint) from public, anon, authenticated;
+revoke execute on function public._matching_donors(public.blood_type, int)                       from public, anon, authenticated;
+revoke execute on function public.promote_to_staff(text, int, text)                              from public, anon, authenticated;
+revoke execute on function public.create_auth_account(text, text, jsonb, jsonb)                  from public, anon, authenticated;
+revoke execute on function public.create_staff_account(text, text, text, int)                    from public, anon, authenticated;
+revoke execute on function public.handle_new_user()                                              from public, anon, authenticated;
+revoke execute on function public._create_profile(auth.users)                                    from public, anon, authenticated;
+revoke execute on function public.handle_user_email_change()                                     from public, anon, authenticated;
+
+-- app functions: logged-in users only (each one checks the role itself)
+revoke execute on function public.book_appointment(bigint, bigint)                                from public, anon;
+revoke execute on function public.cancel_appointment(bigint)                                      from public, anon;
+revoke execute on function public.update_appointment_status(bigint, public.appointment_status)    from public, anon;
+revoke execute on function public.create_donation_request(public.blood_type, int, public.urgency_level, int) from public, anon;
+revoke execute on function public.update_donation_request(bigint, public.blood_type, int, public.urgency_level, int) from public, anon;
+revoke execute on function public.close_donation_request(bigint)                                  from public, anon;
+revoke execute on function public.count_matching_donors(public.blood_type, int)                   from public, anon;
+revoke execute on function public.save_appointment_slot(bigint, int, date, time, time, int)       from public, anon;
+revoke execute on function public.delete_appointment_slot(bigint)                                 from public, anon;
+revoke execute on function public.update_blood_stock(public.blood_type, public.stock_operation, int) from public, anon;
+revoke execute on function public.send_due_reminders()                                            from public, anon;
+revoke execute on function public.staff_dashboard_stats()                                         from public, anon;
+
+grant execute on function public.book_appointment(bigint, bigint)                                to authenticated;
+grant execute on function public.cancel_appointment(bigint)                                      to authenticated;
+grant execute on function public.update_appointment_status(bigint, public.appointment_status)    to authenticated;
+grant execute on function public.create_donation_request(public.blood_type, int, public.urgency_level, int) to authenticated;
+grant execute on function public.update_donation_request(bigint, public.blood_type, int, public.urgency_level, int) to authenticated;
+grant execute on function public.close_donation_request(bigint)                                  to authenticated;
+grant execute on function public.count_matching_donors(public.blood_type, int)                   to authenticated;
+grant execute on function public.save_appointment_slot(bigint, int, date, time, time, int)       to authenticated;
+grant execute on function public.delete_appointment_slot(bigint)                                 to authenticated;
+grant execute on function public.update_blood_stock(public.blood_type, public.stock_operation, int) to authenticated;
+grant execute on function public.send_due_reminders()                                            to authenticated;
+grant execute on function public.staff_dashboard_stats()                                         to authenticated;
+
+
+-- =====================================================================================
+-- 6. ROW LEVEL SECURITY (Role-Based Access Control — NFR-05, NFR-07)
+--    Writes that contain business rules go through the functions above.
+--    Direct table writes are allowed only for: donor profile fields, notification read flag.
+-- =====================================================================================
+alter table public.blood_banks           enable row level security;
+alter table public.profiles              enable row level security;
+alter table public.donors                enable row level security;
+alter table public.blood_bank_staff      enable row level security;
+alter table public.donation_centers      enable row level security;
+alter table public.blood_stock           enable row level security;
+alter table public.appointment_slots     enable row level security;
+alter table public.donation_requests     enable row level security;
+alter table public.donation_appointments enable row level security;
+alter table public.donation_records      enable row level security;
+alter table public.notifications         enable row level security;
+
+-- public directory (centers can be searched before logging in)
+create policy "banks are public"   on public.blood_banks      for select to anon, authenticated using (true);
+create policy "centers are public" on public.donation_centers for select to anon, authenticated using (true);
+
+-- accounts
+create policy "read own profile" on public.profiles for select to authenticated
+  using (user_id = (select auth.uid()));
+
+create policy "donor reads own row" on public.donors for select to authenticated
+  using (user_id = (select auth.uid()));
+create policy "staff read related donors" on public.donors for select to authenticated
+  using (public.staff_can_view_donor(user_id));
+create policy "donor updates own row" on public.donors for update to authenticated
+  using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
+
+create policy "staff reads own row" on public.blood_bank_staff for select to authenticated
+  using (user_id = (select auth.uid()));
+
+-- blood stock: staff of the same bank only (FR-18)
+create policy "staff read bank stock" on public.blood_stock for select to authenticated
+  using (bank_id = public.staff_bank_id());
+
+-- slots: any logged-in user can see availability (FR-13)
+create policy "slots readable" on public.appointment_slots for select to authenticated using (true);
+
+-- requests: donors see published requests (FR-06); staff see their bank's requests (FR-22)
+create policy "donors read requests" on public.donation_requests for select to authenticated
+  using (public.current_user_role() = 'DONOR');
+create policy "staff read bank requests" on public.donation_requests for select to authenticated
+  using (public.center_bank_id(center_id) = public.staff_bank_id());
+
+-- appointments: own (donor) or at the bank's centers (staff, FR-23)
+create policy "donor reads own appointments" on public.donation_appointments for select to authenticated
+  using (donor_id = (select auth.uid()));
+create policy "staff read bank appointments" on public.donation_appointments for select to authenticated
+  using (exists (select 1 from public.appointment_slots s
+                  where s.slot_id = donation_appointments.slot_id
+                    and public.center_bank_id(s.center_id) = public.staff_bank_id()));
+
+-- donation history (FR-17)
+create policy "donor reads own records" on public.donation_records for select to authenticated
+  using (donor_id = (select auth.uid()));
+create policy "staff read bank records" on public.donation_records for select to authenticated
+  using (public.center_bank_id(center_id) = public.staff_bank_id());
+
+-- notifications: donor inbox + staff delivery log (FR-26)
+create policy "donor reads own notifications" on public.notifications for select to authenticated
+  using (donor_id = (select auth.uid()));
+create policy "donor marks own notifications read" on public.notifications for update to authenticated
+  using (donor_id = (select auth.uid())) with check (donor_id = (select auth.uid()));
+create policy "staff read bank notifications" on public.notifications for select to authenticated
+  using (bank_id = public.staff_bank_id());
+
+-- column-level limits for the two direct updates
+revoke insert, update, delete on all tables in schema public from anon;
+revoke insert, delete on all tables in schema public from authenticated;
+revoke update on all tables in schema public from authenticated;
+grant update (full_name, phone_number, region) on public.donors to authenticated;
+grant update (is_read) on public.notifications to authenticated;
+
+
+-- =====================================================================================
+-- 7. REALTIME + SCHEDULER
+-- =====================================================================================
+-- Realtime: the donor app receives new notifications instantly (NFR-04: within 30 seconds)
+do $$
+begin
+  alter publication supabase_realtime add table public.notifications;
+exception when others then
+  raise notice 'Realtime not enabled for notifications (%). The app falls back to refreshing every 30 seconds.', sqlerrm;
+end $$;
+
+-- pg_cron runs the reminder job every 10 minutes (UC-18 Time / Scheduler actor).
+-- If pg_cron is not enabled, the app also calls send_due_reminders() whenever a donor opens it.
+do $$
+begin
+  create extension if not exists pg_cron;
+  begin
+    perform cron.unschedule('nabd-send-reminders');
+  exception when others then null;
+  end;
+  perform cron.schedule('nabd-send-reminders', '*/10 * * * *', 'select public.send_due_reminders();');
+exception when others then
+  raise notice 'pg_cron not available (%). Enable it in Database → Extensions, then run this block again.', sqlerrm;
+end $$;
+
+
+-- =====================================================================================
+-- 8. SEED DATA (same records as the frontend mock data in src/mocks/seed.js)
+-- =====================================================================================
+insert into public.blood_banks (bank_id, name_ar, name_en) values
+  (1, 'بنك الدم المركزي - الرياض',   'Central Blood Bank - Riyadh'),
+  (2, 'بنك الدم الإقليمي - جدة',     'Regional Blood Bank - Jeddah'),
+  (3, 'بنك الدم - المنطقة الشرقية', 'Eastern Province Blood Bank');
+select setval(pg_get_serial_sequence('public.blood_banks', 'bank_id'), 3);
+
+insert into public.donation_centers
+  (center_id, bank_id, region, name_ar, name_en, address_ar, address_en, city_ar, city_en, working_hours, contact_info, latitude, longitude)
+values
+  (1, 1, 'RIYADH',  'مركز التبرع بالدم - العليا',   'Blood Donation Center - Olaya',      'طريق الملك فهد، حي العليا',        'King Fahd Rd, Al Olaya',      'الرياض',      'Riyadh',     '08:00 - 20:00', '011 000 0101', 24.6963, 46.6852),
+  (2, 1, 'RIYADH',  'مركز التبرع بالدم - الملز',    'Blood Donation Center - Al Malaz',   'شارع الستين، حي الملز',            'Al Sitteen St, Al Malaz',     'الرياض',      'Riyadh',     '08:00 - 22:00', '011 000 0102', 24.6648, 46.7317),
+  (3, 2, 'MAKKAH',  'مركز التبرع بالدم - الروضة',   'Blood Donation Center - Al Rawdah',  'شارع الأمير سلطان، حي الروضة',     'Prince Sultan St, Al Rawdah', 'جدة',         'Jeddah',     '09:00 - 21:00', '012 000 0201', 21.5655, 39.1531),
+  (4, 2, 'MAKKAH',  'مركز التبرع بالدم - العزيزية', 'Blood Donation Center - Al Aziziyah','الطريق الدائري الثالث، حي العزيزية','Third Ring Rd, Al Aziziyah',  'مكة المكرمة', 'Makkah',     '08:00 - 16:00', '012 000 0202', 21.4036, 39.8590),
+  (5, 3, 'EASTERN', 'مركز التبرع بالدم - الدمام',   'Blood Donation Center - Dammam',     'طريق الملك سعود، حي الفيصلية',     'King Saud Rd, Al Faisaliyah', 'الدمام',      'Dammam',     '08:00 - 20:00', '013 000 0301', 26.4207, 50.0888),
+  (6, 3, 'EASTERN', 'مركز التبرع بالدم - الخبر',    'Blood Donation Center - Al Khobar',  'طريق الأمير تركي، حي الكورنيش',    'Prince Turki Rd, Corniche',   'الخبر',       'Al Khobar',  '09:00 - 21:00', '013 000 0302', 26.2950, 50.2180);
+select setval(pg_get_serial_sequence('public.donation_centers', 'center_id'), 6);
+
+insert into public.blood_stock (bank_id, blood_type, available_units, last_updated)
+select b, bt::public.blood_type, u, now() - interval '1 day'
+from (values
+  (1,'A+',32),(1,'A-',14),(1,'B+',21),(1,'B-',6),(1,'AB+',9),(1,'AB-',3),(1,'O+',48),(1,'O-',8),
+  (2,'A+',18),(2,'A-',11),(2,'B+',25),(2,'B-',12),(2,'AB+',7),(2,'AB-',4),(2,'O+',40),(2,'O-',5),
+  (3,'A+',27),(3,'A-',9),(3,'B+',15),(3,'B-',10),(3,'AB+',12),(3,'AB-',2),(3,'O+',36),(3,'O-',11)
+) as v(b, bt, u);
+
+-- Time slots: today + next 13 days, no Fridays, 4 slots a day per center
+insert into public.appointment_slots (center_id, slot_date, start_time, end_time, max_donors)
+select c.center_id, d::date, t.s, t.e, t.m
+  from public.donation_centers c
+ cross join generate_series(public.app_today(), public.app_today() + 13, interval '1 day') as d
+ cross join (values (time '09:00', time '10:00', 4), (time '10:00', time '11:00', 4),
+                    (time '16:00', time '17:00', 3), (time '17:00', time '18:00', 3)) as t(s, e, m)
+ where extract(isodow from d) <> 5;
+
+-- Donation requests (#1038 … #1047)
+insert into public.donation_requests (request_id, center_id, required_blood_type, quantity, urgency_level, status, created_at, updated_at, closed_at)
+values
+  (1038, 2, 'AB-', 1, 'URGENT', 'CLOSED', now() - interval '9 days',     now() - interval '9 days', now() - interval '8 days 14 hours'),
+  (1042, 1, 'A+',  4, 'URGENT', 'ACTIVE', now() - interval '12 minutes', now() - interval '12 minutes', null),
+  (1043, 2, 'O-',  2, 'MEDIUM', 'ACTIVE', now() - interval '5 hours',    now() - interval '5 hours', null),
+  (1044, 1, 'B+',  3, 'NORMAL', 'ACTIVE', now() - interval '26 hours',   now() - interval '26 hours', null),
+  (1045, 3, 'A+',  5, 'MEDIUM', 'ACTIVE', now() - interval '8 hours',    now() - interval '8 hours', null),
+  (1046, 4, 'O+',  6, 'URGENT', 'ACTIVE', now() - interval '3 hours',    now() - interval '3 hours', null),
+  (1047, 5, 'A-',  2, 'NORMAL', 'ACTIVE', now() - interval '30 hours',   now() - interval '30 hours', null);
+select setval(pg_get_serial_sequence('public.donation_requests', 'request_id'), 1047);
+
+
+-- =====================================================================================
+-- 9. DEMO ACCOUNTS + their appointments, history and notifications
+--    Staff  staff@nabd.sa / Staff@123 (Riyadh bank) · staff.jeddah@nabd.sa · staff.east@nabd.sa
+--    Donor  donor@nabd.sa / Donor@123 (A+, Riyadh) + 6 more donors with password Donor@123
+--    Delete this section if you do not want demo accounts.
+-- =====================================================================================
+do $$
+declare
+  today date := public.app_today();
+  s1 uuid; s2 uuid; s3 uuid;
+  d1 uuid; d2 uuid; d3 uuid; d4 uuid; d5 uuid; d6 uuid; d7 uuid;
+  wd1 date; wd2 date; wd5 date;   -- next working days (Friday skipped)
+  a_today1 bigint; a_today2 bigint; a_today3 bigint; a_up bigint; a_cancel bigint; a_hist bigint;
+begin
+  s1 := public.create_staff_account('staff@nabd.sa',        'Staff@123', 'محمد العتيبي', 1);
+  s2 := public.create_staff_account('staff.jeddah@nabd.sa', 'Staff@123', 'أمل الغامدي',  2);
+  s3 := public.create_staff_account('staff.east@nabd.sa',   'Staff@123', 'سعد الدوسري',  3);
+
+  d1 := public.create_auth_account('donor@nabd.sa',        'Donor@123', '{}', '{"full_name":"ريم العتيبي","phone_number":"0551112233","blood_type":"A+","region":"RIYADH"}');
+  d2 := public.create_auth_account('faisal@example.com',   'Donor@123', '{}', '{"full_name":"فيصل القحطاني","phone_number":"0552223344","blood_type":"O+","region":"RIYADH"}');
+  d3 := public.create_auth_account('lama@example.com',     'Donor@123', '{}', '{"full_name":"لمى الدوسري","phone_number":"0553334455","blood_type":"A+","region":"RIYADH"}');
+  d4 := public.create_auth_account('mohammed@example.com', 'Donor@123', '{}', '{"full_name":"محمد الشهري","phone_number":"0554445566","blood_type":"B+","region":"RIYADH"}');
+  d5 := public.create_auth_account('khalid@example.com',   'Donor@123', '{}', '{"full_name":"خالد الزهراني","phone_number":"0555556677","blood_type":"A+","region":"MAKKAH"}');
+  d6 := public.create_auth_account('hind@example.com',     'Donor@123', '{}', '{"full_name":"هند الشمري","phone_number":"0556667788","blood_type":"A-","region":"EASTERN"}');
+  d7 := public.create_auth_account('abdullah@example.com', 'Donor@123', '{}', '{"full_name":"عبدالله الحربي","phone_number":"0557778899","blood_type":"O-","region":"MADINAH"}');
+
+  update public.donation_requests set created_by = s1 where center_id in (1, 2);
+  update public.donation_requests set created_by = s2 where center_id in (3, 4);
+  update public.donation_requests set created_by = s3 where center_id in (5, 6);
+
+  wd1 := today + 1; if extract(isodow from wd1) = 5 then wd1 := wd1 + 1; end if;
+  wd2 := today + 2; if extract(isodow from wd2) = 5 then wd2 := wd2 + 1; end if;
+  wd5 := today + 5; if extract(isodow from wd5) = 5 then wd5 := wd5 + 1; end if;
+
+  -- today at the Riyadh bank (slots are added if today is a Friday) (staff "Donor appointments" page)
+  insert into public.appointment_slots (center_id, slot_date, start_time, end_time, max_donors)
+  select x.c, today, x.s, x.e, 4 from (values (1, time '09:00', time '10:00'), (1, time '10:00', time '11:00'), (2, time '16:00', time '17:00')) x(c, s, e)
+  where not exists (select 1 from public.appointment_slots where center_id = x.c and slot_date = today and start_time = x.s);
+
+  insert into public.donation_appointments (donor_id, slot_id, booking_date) values
+    (d2, (select slot_id from public.appointment_slots where center_id = 1 and slot_date = today and start_time = '09:00'), now() - interval '1 day')
+    returning appointment_id into a_today1;
+  insert into public.donation_appointments (donor_id, slot_id, request_id, booking_date) values
+    (d3, (select slot_id from public.appointment_slots where center_id = 1 and slot_date = today and start_time = '10:00'), 1042, now() - interval '1 day')
+    returning appointment_id into a_today2;
+  insert into public.donation_appointments (donor_id, slot_id, request_id, booking_date) values
+    (d4, (select slot_id from public.appointment_slots where center_id = 2 and slot_date = today and start_time = '16:00'), 1044, now() - interval '1 day')
+    returning appointment_id into a_today3;
+
+  -- a full slot tomorrow (greyed out on the booking page)
+  update public.appointment_slots set max_donors = 2 where center_id = 1 and slot_date = wd1 and start_time = '10:00';
+  insert into public.donation_appointments (donor_id, slot_id, booking_date)
+  select d, (select slot_id from public.appointment_slots where center_id = 1 and slot_date = wd1 and start_time = '10:00'), now() - interval '1 day'
+    from unnest(array[d2, d4]) d;
+
+  -- demo donor: one upcoming + one cancelled
+  insert into public.donation_appointments (donor_id, slot_id, request_id) values
+    (d1, (select slot_id from public.appointment_slots where center_id = 1 and slot_date = wd2 and start_time = '10:00'), 1042)
+    returning appointment_id into a_up;
+  insert into public.donation_appointments (donor_id, slot_id, status, status_updated_at, booking_date) values
+    (d1, (select slot_id from public.appointment_slots where center_id = 2 and slot_date = wd5 and start_time = '16:00'), 'CANCELLED', now() - interval '3 hours', now() - interval '2 days')
+    returning appointment_id into a_cancel;
+
+  -- past appointments → history
+  insert into public.appointment_slots (center_id, slot_date, start_time, end_time, max_donors, current_bookings) values
+    (1, today - 96,  '09:00', '10:00', 4, 0), (2, today - 210, '16:00', '17:00', 4, 0),
+    (1, today - 120, '10:00', '11:00', 4, 0), (1, today - 40,  '17:00', '18:00', 4, 0), (3, today - 30, '09:00', '10:00', 4, 0);
+
+  insert into public.donation_appointments (donor_id, slot_id, status, status_updated_at, booking_date, reminder_sent_at) values
+    (d1, (select max(slot_id) from public.appointment_slots where center_id = 1 and slot_date = today - 96),  'COMPLETED', now() - interval '96 days',  now() - interval '100 days', now() - interval '97 days')
+    returning appointment_id into a_hist;
+  insert into public.donation_appointments (donor_id, slot_id, status, status_updated_at, booking_date) values
+    (d1, (select max(slot_id) from public.appointment_slots where center_id = 2 and slot_date = today - 210), 'COMPLETED', now() - interval '210 days', now() - interval '215 days'),
+    (d2, (select max(slot_id) from public.appointment_slots where center_id = 1 and slot_date = today - 120), 'COMPLETED', now() - interval '120 days', now() - interval '125 days'),
+    (d3, (select max(slot_id) from public.appointment_slots where center_id = 1 and slot_date = today - 40),  'NO_SHOW',   now() - interval '40 days',  now() - interval '45 days'),
+    (d5, (select max(slot_id) from public.appointment_slots where center_id = 3 and slot_date = today - 30),  'DEFERRED',  now() - interval '30 days',  now() - interval '33 days');
+
+  insert into public.donation_records (donor_id, appointment_id, center_id, donation_date, blood_type)
+  select a.donor_id, a.appointment_id, s.center_id, s.slot_date, d.blood_type
+    from public.donation_appointments a
+    join public.appointment_slots s on s.slot_id = a.slot_id
+    join public.donors d on d.user_id = a.donor_id
+   where a.status = 'COMPLETED';
+
+  -- slot booking counters = active appointments
+  update public.appointment_slots s
+     set current_bookings = (select count(*) from public.donation_appointments a
+                              where a.slot_id = s.slot_id and a.status <> 'CANCELLED');
+
+  -- notifications (same as the mock data)
+  perform public._send_notification(d1, 'REMINDER',     null, null, a_hist);
+  perform public._send_notification(d1, 'CANCELLATION', null, null, a_cancel);
+  perform public._send_notification(d1, 'CONFIRMATION', null, null, a_up);
+  perform public._send_notification(d1, 'MATCHING',     1, 1042, null);
+  perform public._send_notification(d3, 'MATCHING',     1, 1042, null);
+  perform public._send_notification(d4, 'MATCHING',     1, 1044, null);
+  perform public._send_notification(d5, 'MATCHING',     2, 1045, null);
+  perform public._send_notification(d6, 'MATCHING',     3, 1047, null);
+  perform public._send_notification(d2, 'CONFIRMATION', null, null, a_today1);
+  perform public._send_notification(d3, 'CONFIRMATION', null, null, a_today2);
+  perform public._send_notification(d4, 'CONFIRMATION', null, null, a_today3);
+
+  -- realistic times, read flags and two failed deliveries for the staff delivery log
+  update public.notifications set sent_at = now() - interval '97 days',  is_read = true  where donor_id = d1 and type = 'REMINDER';
+  update public.notifications set sent_at = now() - interval '3 hours',  is_read = true  where donor_id = d1 and type = 'CANCELLATION';
+  update public.notifications set sent_at = now() - interval '30 minutes'                where donor_id = d1 and type = 'CONFIRMATION';
+  update public.notifications set sent_at = now() - interval '12 minutes'                where request_id = 1042 and type = 'MATCHING';
+  update public.notifications set delivery_status = 'FAILED'                             where donor_id = d3 and request_id = 1042;
+  update public.notifications set sent_at = now() - interval '26 hours', is_read = true  where request_id = 1044 and type = 'MATCHING';
+  update public.notifications set sent_at = now() - interval '8 hours'                   where request_id = 1045;
+  update public.notifications set sent_at = now() - interval '30 hours', delivery_status = 'FAILED' where request_id = 1047;
+  update public.notifications set sent_at = now() - interval '1 day', is_read = true     where appointment_id in (a_today1, a_today2, a_today3);
+
+  raise notice 'NABD demo accounts created: staff@nabd.sa / Staff@123 and donor@nabd.sa / Donor@123';
+exception when others then
+  raise notice 'Demo accounts were NOT created (%). Create staff from Authentication → Add user, then run: select public.promote_to_staff(''staff@nabd.sa'', 1, ''Staff name'');', sqlerrm;
+end $$;
+
+-- Done ✔

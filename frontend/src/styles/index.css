@@ -1,0 +1,105 @@
+@import 'tailwindcss';
+@import 'leaflet/dist/leaflet.css';
+
+/* ───────────────── NABD design tokens (from the Figma file "NABD | نبض — Editable UI Design") ───────────────── */
+@theme {
+  --font-sans: 'Cairo', system-ui, -apple-system, 'Segoe UI', Tahoma, sans-serif;
+  --font-mono: ui-monospace, 'Courier New', Courier, monospace;
+
+  --color-brand-50: #fdf3f3;
+  --color-brand-100: #fbeaea; /* pink banners (notifications, alerts) */
+  --color-brand-200: #f5cfcd;
+  --color-brand-300: #eba7a4;
+  --color-brand-400: #db6f6a;
+  --color-brand-500: #c4433d;
+  --color-brand-600: #b02e28; /* primary red (buttons, active) */
+  --color-brand-700: #9a2722; /* titles */
+  --color-brand-800: #7c201d; /* burgundy (staff sidebar) */
+  --color-brand-900: #5e1816;
+  --color-brand-950: #3a0d0c;
+
+  --color-navy: #2f3f6b; /* staff sidebar middle + avatar */
+  --color-ink: #1f2430;
+  --color-blush: #fbeaea;
+  --color-surface: #f4f6f9; /* staff pages + gray donor pages */
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+  body {
+    @apply bg-white font-sans text-ink antialiased;
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  input[type='date']::-webkit-calendar-picker-indicator,
+  input[type='time']::-webkit-calendar-picker-indicator {
+    cursor: pointer;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-2xl border border-gray-200/80 bg-white shadow-[0_1px_3px_rgba(16,24,40,0.06)];
+  }
+  .field-label {
+    @apply mb-2 block text-base font-extrabold text-ink;
+  }
+  .field {
+    @apply h-12 w-full rounded-xl border border-gray-200 bg-white px-4 text-[15px] font-bold text-ink outline-none transition [direction:inherit] placeholder:font-bold placeholder:text-ink focus:border-brand-400 focus:ring-4 focus:ring-brand-100;
+  }
+  .field-error {
+    @apply border-brand-500 ring-4 ring-brand-50;
+  }
+  .btn-primary {
+    background: linear-gradient(90deg, #a52923 0%, #c43a33 50%, #a52923 100%);
+    box-shadow: 0 6px 14px -6px rgba(176, 46, 40, 0.55);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: linear-gradient(90deg, #94241f 0%, #b3322c 50%, #94241f 100%);
+  }
+  .staff-sidebar {
+    background: linear-gradient(180deg, #b3262a 0%, #8e2235 22%, #33407a 55%, #5b2346 82%, #6e1a2a 100%);
+  }
+  .page-title {
+    @apply text-xl font-extrabold text-brand-600;
+  }
+}
+
+/* Leaflet map inside cards */
+.leaflet-container {
+  font-family: inherit;
+  border-radius: 1rem;
+}
+.nabd-pin {
+  background: transparent;
+  border: none;
+}
+
+/* Small entrance animation for pages */
+@keyframes nabd-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.page-enter {
+  animation: nabd-fade-up 0.25s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter {
+    animation: none;
+  }
+}
