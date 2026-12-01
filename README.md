@@ -120,4 +120,4 @@ Access control uses **Row Level Security**: donors see only their own data and s
 
 ## Team
 
-Dalia Alsuwailem · Aroob Alosaili · Raneem Alsunaydi · Rana AlOtaibi · Jodie Alboush · Sarah Allwaimi
+Aroob Alosaili · Rana AlOtaibi · Sarah Allwaimi
