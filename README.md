@@ -117,7 +117,3 @@ The important rules run inside the database as PostgreSQL functions, so they can
 - Reminders are sent 24 hours before each appointment (pg_cron)
 
 Access control uses **Row Level Security**: donors see only their own data and staff see only their own blood bank's data.
-
-## Team
-
-Aroob Alosaili · Rana AlOtaibi · Sarah Allwaimi
