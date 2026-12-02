@@ -904,7 +904,10 @@ revoke insert, delete on all tables in schema public from authenticated;
 revoke update on all tables in schema public from authenticated;
 grant update (full_name, phone_number, region) on public.donors to authenticated;
 grant update (is_read) on public.notifications to authenticated;
-
+-- Table privileges (new Supabase projects do not grant these automatically)
+grant usage on schema public to anon, authenticated;
+grant select on all tables in schema public to authenticated;
+grant select on public.blood_banks, public.donation_centers to anon;
 
 -- =====================================================================================
 -- 7. REALTIME + SCHEDULER
